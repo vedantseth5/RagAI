@@ -4,7 +4,7 @@ from typing import List
 import torch
 
 class EmbeddingGenerator:
-    def __init__(self, model_name: str = "BAAI/bge-m3"):
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2"):
         """Initialize with a sentence transformer model"""
         self.model_name = model_name
         self.model = SentenceTransformer(model_name)
