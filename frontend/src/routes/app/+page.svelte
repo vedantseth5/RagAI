@@ -384,27 +384,30 @@
     }
   }
 
+  let queryMode = documents.length > 0; // true: Query Document, false: Stream Chat
+
+  function toggleQueryMode() {
+    queryMode = !queryMode;
+  }
+
   // Handle chat submission with streaming
   async function handleChatSubmit() {
     if (!currentQuestion.trim() || isQuerying) return;
-    
     const question = currentQuestion.trim();
     currentQuestion = '';
-    
-    // Add user message
+
     chatMessages = [...chatMessages, {
       type: 'user',
       content: question,
       timestamp: new Date()
     }];
 
-    // Add streaming message placeholder
     const streamingMessageId = Date.now();
     chatMessages = [...chatMessages, {
       id: streamingMessageId,
       type: 'assistant',
       content: '',
-      rawContent: '', // Store raw markdown
+      rawContent: '',
       sources: [],
       model: selectedModel,
       streaming: true,
@@ -416,19 +419,9 @@
 
     try {
       const token = localStorage.getItem('access_token');
-      
-      // Choose endpoint based on whether documents are available
-      const endpoint = documents.length > 0 ? '/query/stream/' : '/chat/stream/';
-      const requestBody = documents.length > 0 
-        ? {
-            question: question,
-            top_k: 5,
-            model: selectedModel
-          }
-        : {
-            message: question,
-            model: selectedModel
-          };
+      const endpoint = queryMode ? '/query/stream/' : '/chat/stream/';
+      const requestBody = { question, model: selectedModel, top_k: 5 };
+
 
       const response = await fetch(`${API_BASE}${endpoint}`, {
         method: 'POST',
@@ -873,9 +866,22 @@
 
         <div class="chat-input-section">
           <div class="input-container">
+            <button
+              on:click={toggleQueryMode}
+              class="toggle-mode-btn"
+              title={queryMode ? "Switch to Stream Chat" : "Switch to Query Document"}
+              aria-label="Toggle chat mode"
+              style="min-width:2.5rem;height:2.5rem;margin-right:0.5rem;"
+            >
+              {#if queryMode}
+                <FileText size={16} /> Query Doc
+              {:else}
+                <Bot size={16} /> Chat
+              {/if}
+            </button>
             <textarea
               bind:value={currentQuestion}
-              placeholder={documents.length > 0 ? "Ask a question about your documents..." : "Ask me anything..."}
+              placeholder={queryMode ? "Ask a question about your documents..." : "Ask me anything..."}
               disabled={isQuerying}
               on:keypress={handleKeyPress}
               rows="1"
@@ -2136,6 +2142,23 @@
   :global(.message-user .message-text hr) {
     border-top-color: rgba(255, 255, 255, 0.3);
   }
-
-  /* ... rest of existing styles ... */
+  
+.toggle-mode-btn {
+  background: var(--gray-100);
+  color: var(--gray-700);
+  border: none;
+  border-radius: var(--border-radius-lg);
+  cursor: pointer;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  transition: all 0.2s ease;
+  box-shadow: var(--shadow-sm);
+}
+.toggle-mode-btn:hover {
+  background: var(--primary-50);
+  color: var(--primary-600);
+}
 </style>

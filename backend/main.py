@@ -9,6 +9,7 @@ import hashlib
 from pathlib import Path
 import requests
 import json
+from dotenv import load_dotenv
 
 from pdf_processor import PDFProcessor
 from vector_store import VectorStore
@@ -25,15 +26,20 @@ from auth import (
     SecurityMiddleware
 )
 
+load_dotenv()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
 app = FastAPI(title="RAG Pipeline API", version="1.0.0")
 
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  
+    allow_origins=["http:
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
+    max_age=86400
 )
 
 
@@ -54,8 +60,8 @@ DEFAULT_MODEL = "qwen3:0.6b"
 
 class QueryRequest(BaseModel):
     question: str
-    top_k: int = 5
     model: str = DEFAULT_MODEL
+    top_k: int = 5  
 
 class QueryResponse(BaseModel):
     answer: str
@@ -210,29 +216,21 @@ async def query_documents(
     request: QueryRequest,
     current_user: UserProfile = Depends(get_current_active_user)
 ):
-    """Query documents using RAG with Ollama"""
-    
+    """Query documents using RAG with Ollama or Gemini"""
     try:
         
         query_embedding = embedding_generator.generate_embeddings([request.question])[0]
-        
-        
         similar_chunks = vector_store.search_similar(
             query_embedding, 
             top_k=request.top_k,
             user_id=current_user.id
         )
-        
         if not similar_chunks:
             raise HTTPException(status_code=404, detail="No relevant documents found")
-        
-        
         context = "\n\n".join([
             f"Source: {chunk['filename']}\nContent: {chunk['content']}"
             for chunk in similar_chunks
         ])
-        
-        
         prompt = f"""Based on the following context from documents, please answer the question. If the answer cannot be found in the context, please say so.
 
 Context:
@@ -242,29 +240,31 @@ Question: {request.question}
 
 Answer:"""
 
-        
-        response = requests.post(
-            f"{OLLAMA_BASE_URL}/api/generate",
-            json={
-                "model": request.model,
-                "prompt": prompt,
-                "stream": False,
-                "options": {
-                    "temperature": 0.1,
-                    "top_p": 0.9,
-                    "top_k": 40
-                }
-            },
-            timeout=60
-        )
-        
-        if response.status_code != 200:
-            raise HTTPException(status_code=500, detail=f"Ollama error: {response.text}")
-        
-        ollama_response = response.json()
-        answer = ollama_response.get("response", "").strip()
-        
-        
+        if is_gemini_model(request.model):
+            try:
+                answer = call_gemini_api(request.model, prompt).strip()
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"Gemini error: {str(e)}")
+        else:
+            response = requests.post(
+                f"{OLLAMA_BASE_URL}/api/generate",
+                json={
+                    "model": request.model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {
+                        "temperature": 0.1,
+                        "top_p": 0.9,
+                        "top_k": 40
+                    }
+                },
+                timeout=60
+            )
+            if response.status_code != 200:
+                raise HTTPException(status_code=500, detail=f"Ollama error: {response.text}")
+            ollama_response = response.json()
+            answer = ollama_response.get("response", "").strip()
+
         sources = [
             {
                 "filename": chunk["filename"],
@@ -273,60 +273,100 @@ Answer:"""
             }
             for chunk in similar_chunks
         ]
-        
         return QueryResponse(
             answer=answer,
             sources=sources,
             model_used=request.model
         )
-        
     except requests.exceptions.RequestException as e:
-        raise HTTPException(status_code=503, detail=f"Could not connect to Ollama: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"Could not connect to model API: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
 
-@app.get("/ollama/models")
-async def get_available_models():
-    """Get list of available Ollama models"""
+def get_gemini_models():
+    """Fetch Gemini models from API (see data_generator.py for details)"""
+    import requests
+    url = "https:
+    headers = {"x-goog-api-key": GEMINI_API_KEY}
+    try:
+        response = requests.get(url, headers=headers, timeout=10)
+        response.raise_for_status()
+        result = response.json()
+        models = []
+        if "models" in result:
+            for model in result["models"]:
+                model_name = model.get("name", "")
+                if model_name.startswith("models/"):
+                    model_name = model_name[7:]
+                if "generateContent" in model.get("supportedGenerationMethods", []):
+                    models.append({"name": model_name, "source": "gemini"})
+        return models
+    except Exception:
+        
+        return [
+            {"name": "gemini-2.0-flash", "source": "gemini"},
+            {"name": "gemini-1.5-flash", "source": "gemini"},
+            {"name": "gemini-1.5-pro", "source": "gemini"},
+            {"name": "gemini-1.0-pro", "source": "gemini"},
+        ]
+
+def get_ollama_models():
+    """Fetch Ollama models from Ollama API"""
     try:
         response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=10)
         if response.status_code == 200:
             models = response.json().get("models", [])
-            return JSONResponse(content={"models": [model["name"] for model in models]})
+            return [{"name": model["name"], "source": "ollama"} for model in models]
         else:
-            raise HTTPException(status_code=503, detail="Could not fetch models from Ollama")
-    except requests.exceptions.RequestException:
-        raise HTTPException(status_code=503, detail="Ollama service not available")
+            return []
+    except Exception:
+        return []
+
+@app.get("/ollama/models")
+async def get_available_models():
+    """Get list of available Ollama and Gemini models (flat list of names only)"""
+    ollama_models = get_ollama_models()
+    gemini_models = get_gemini_models()
+
+    
+    def normalize(models):
+        result = []
+        for m in models:
+            if isinstance(m, dict) and "name" in m:
+                result.append(m["name"])
+            elif isinstance(m, str):
+                result.append(m)
+        return result
+
+    ollama_models = normalize(ollama_models)
+    gemini_models = normalize(gemini_models)
+
+    all_models = ollama_models + gemini_models
+    return JSONResponse(content={"models": all_models})
 
 @app.post("/query/stream/")
 async def query_documents_stream(
     request: QueryRequest,
     current_user: UserProfile = Depends(get_current_active_user)
 ):
-    """Query documents with streaming response from Ollama"""
+    """Query documents with streaming response from Ollama or Gemini"""
     from fastapi.responses import StreamingResponse
     import json
-    
+
     try:
-        
         query_embedding = embedding_generator.generate_embeddings([request.question])[0]
-        
-        
         similar_chunks = vector_store.search_similar(
-            query_embedding, 
+            query_embedding,
             top_k=request.top_k,
             user_id=current_user.id
         )
-        
         if not similar_chunks:
             raise HTTPException(status_code=404, detail="No relevant documents found")
-        
-        
+
         context = "\n\n".join([
             f"Source: {chunk['filename']}\nContent: {chunk['content']}"
             for chunk in similar_chunks
         ])
-        
         prompt = f"""Based on the following context from documents, please answer the question. If the answer cannot be found in the context, please say so.
 
 Context:
@@ -338,7 +378,6 @@ Answer:"""
 
         def generate_stream():
             try:
-                
                 sources = [
                     {
                         "filename": chunk["filename"],
@@ -347,45 +386,135 @@ Answer:"""
                     }
                     for chunk in similar_chunks
                 ]
-                
                 yield f"data: {json.dumps({'type': 'sources', 'data': sources})}\n\n"
-                
-                
-                response = requests.post(
-                    f"{OLLAMA_BASE_URL}/api/generate",
-                    json={
-                        "model": request.model,
-                        "prompt": prompt,
-                        "stream": True,
-                        "options": {
-                            "temperature": 0.1,
-                            "top_p": 0.9,
-                            "top_k": 40
-                        }
-                    },
-                    stream=True,
-                    timeout=60
-                )
-                
-                for line in response.iter_lines():
-                    if line:
-                        chunk_data = json.loads(line)
-                        if "response" in chunk_data:
-                            yield f"data: {json.dumps({'type': 'token', 'data': chunk_data['response']})}\n\n"
-                        
-                        if chunk_data.get("done", False):
-                            yield f"data: {json.dumps({'type': 'done', 'data': {'model_used': request.model}})}\n\n"
-                            break
-                            
+
+                if "gemini" in request.model:
+                    try:
+                        answer = call_gemini_api(request.model, prompt).strip()
+                        yield f"data: {json.dumps({'type': 'token', 'data': answer})}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'data': {'model_used': request.model}})}\n\n"
+                    except Exception as e:
+                        yield f"data: {json.dumps({'type': 'error', 'data': str(e)})}\n\n"
+                else:
+                    response = requests.post(
+                        f"{OLLAMA_BASE_URL}/api/generate",
+                        json={
+                            "model": request.model,
+                            "prompt": prompt,
+                            "stream": True,
+                            "options": {
+                                "temperature": 0.1,
+                                "top_p": 0.9,
+                                "top_k": 40
+                            }
+                        },
+                        stream=True,
+                        timeout=60
+                    )
+                    for line in response.iter_lines():
+                        if line:
+                            chunk_data = json.loads(line)
+                            if "response" in chunk_data:
+                                yield f"data: {json.dumps({'type': 'token', 'data': chunk_data['response']})}\n\n"
+                            if chunk_data.get("done", False):
+                                yield f"data: {json.dumps({'type': 'done', 'data': {'model_used': request.model}})}\n\n"
+                                break
             except Exception as e:
                 yield f"data: {json.dumps({'type': 'error', 'data': str(e)})}\n\n"
-        
+
         return StreamingResponse(generate_stream(), media_type="text/plain")
-    
+
     except requests.exceptions.RequestException as e:
-        raise HTTPException(status_code=503, detail=f"Could not connect to Ollama: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"Could not connect to model API: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
+
+@app.post("/chat/stream/")
+async def chat_stream(
+    request: QueryRequest,
+    current_user: UserProfile = Depends(get_current_active_user)
+):
+    """
+    Chat streaming endpoint (same logic as /query/stream/ but without RAG context).
+    Supports both Ollama and Gemini models.
+    """
+    from fastapi.responses import StreamingResponse
+    import json
+
+    try:
+        prompt = request.question  
+
+        def generate_stream():
+            try:
+                
+                yield f"data: {json.dumps({'type': 'sources', 'data': []})}\n\n"
+
+                if "gemini" in request.model:
+                    try:
+                        answer = call_gemini_api(request.model, prompt).strip()
+                        yield f"data: {json.dumps({'type': 'token', 'data': answer})}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'data': {'model_used': request.model}})}\n\n"
+                    except Exception as e:
+                        yield f"data: {json.dumps({'type': 'error', 'data': str(e)})}\n\n"
+                else:
+                    response = requests.post(
+                        f"{OLLAMA_BASE_URL}/api/generate",
+                        json={
+                            "model": request.model,
+                            "prompt": prompt,
+                            "stream": True,
+                            "options": {
+                                "temperature": 0.1,
+                                "top_p": 0.9,
+                                "top_k": 40
+                            }
+                        },
+                        stream=True,
+                        timeout=60
+                    )
+                    for line in response.iter_lines():
+                        if line:
+                            chunk_data = json.loads(line)
+                            if "response" in chunk_data:
+                                yield f"data: {json.dumps({'type': 'token', 'data': chunk_data['response']})}\n\n"
+                            if chunk_data.get("done", False):
+                                yield f"data: {json.dumps({'type': 'done', 'data': {'model_used': request.model}})}\n\n"
+                                break
+            except Exception as e:
+                yield f"data: {json.dumps({'type': 'error', 'data': str(e)})}\n\n"
+
+        return StreamingResponse(generate_stream(), media_type="text/plain")
+
+    except requests.exceptions.RequestException as e:
+        raise HTTPException(status_code=503, detail=f"Could not connect to model API: {str(e)}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing chat: {str(e)}")
+
+def is_gemini_model(model_name):
+    return model_name.startswith("gemini-")
+
+def call_gemini_api(model, prompt):
+    url = f"https:
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+    }
+    data = {
+        "contents": [{
+            "parts": [{
+                "text": prompt
+            }]
+        }]
+    }
+    response = requests.post(url, headers=headers, json=data, timeout=60)
+    response.raise_for_status()
+    result = response.json()
+    
+    if "candidates" in result and result["candidates"]:
+        parts = result["candidates"][0].get("content", {}).get("parts", [])
+        if parts:
+            return parts[0].get("text", "")
+    return ""
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

@@ -372,19 +372,28 @@ class AuthManager:
         return request.client.host
     
     async def signup(self, user_data: UserSignup, request: Request) -> TokenResponse:
-        """User signup"""
+        errors = []
+        
         try:
-            
             validate_email(user_data.email)
-        except EmailNotValidError:
+        except EmailNotValidError as e:
+            errors.append({"loc": ["email"], "msg": str(e)})
+
+        
+        if self.db.get_user_by_email(user_data.email):
+            errors.append({"loc": ["email"], "msg": "Email already registered"})
+
+        
+
+        if errors:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid email format"
+                detail=errors
             )
-        
+
         
         password_hash = self.hash_password(user_data.password)
-        
+
         
         user_id = self.db.create_user(
             email=user_data.email,
